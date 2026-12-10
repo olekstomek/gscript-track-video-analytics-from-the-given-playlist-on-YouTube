@@ -5,8 +5,9 @@
  *
  *   B1        date and time of the last update
  *   D1        link to the playlist (read back by "Refresh data" and by the time-driven trigger)
- *   A3:G      one row per video, filled in by this script
- *   H:L       formulas in the spreadsheet itself (ratios per view, percent of likes, ...)
+ *   A3:L      one row per video, filled in by this script:
+ *             A:G  data from the YouTube API (title, published at, views, likes, dislikes, comments, duration)
+ *             H:L  ratios computed by the script (L / V, D / V, % L, % D, C / V)
  */
 const Config = Object.freeze({
   SHEET_NAME: 'Video Stats',
@@ -22,7 +23,14 @@ const Config = Object.freeze({
 })
 
 // Order of the columns written by the script, starting at column A.
-const COLUMNS = Object.freeze(['title', 'publishedAt', 'views', 'likes', 'dislikes', 'comments', 'duration'])
+const COLUMNS = Object.freeze([
+  'title', 'publishedAt', 'views', 'likes', 'dislikes', 'comments', 'duration',
+  'likesPerView', 'dislikesPerView', 'likesPercent', 'dislikesPercent', 'commentsPerView'
+])
+
+// Ratio columns are written as fractions (0.035) and shown as percents (3.50%).
+const RATIO_COLUMNS = Object.freeze(['likesPerView', 'dislikesPerView', 'likesPercent', 'dislikesPercent', 'commentsPerView'])
+const RATIO_NUMBER_FORMAT = '0.00%'
 
 // ISO 8601 duration as returned by the YouTube API, e.g. PT1H36M26S, P1DT2H3M4S or P0D.
 const ISO_8601_DURATION_REGEX = /^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/
@@ -83,7 +91,7 @@ function refreshData() {
   withSheetLock(() => writeStats(videos))
 }
 
-/** Menu action: removes the data written by the script. Formulas in other columns are kept. */
+/** Menu action: removes the data written by the script. Cells to the right of the table are kept. */
 function clearData() {
   withSheetLock(() => {
     const sheet = getStatsSheet()
@@ -175,6 +183,11 @@ function writeStats(videos) {
     const range = sheet.getRange(Config.FIRST_DATA_ROW, Config.FIRST_DATA_COLUMN, rows.length, COLUMNS.length)
     range.setValues(rows)
 
+    // Columns are found by name, so the ratios must stay one contiguous block in COLUMNS.
+    const firstRatioColumn = Config.FIRST_DATA_COLUMN + COLUMNS.indexOf(RATIO_COLUMNS[0])
+    sheet.getRange(Config.FIRST_DATA_ROW, firstRatioColumn, rows.length, RATIO_COLUMNS.length)
+      .setNumberFormat(RATIO_NUMBER_FORMAT)
+
     // Titles are rich text links rather than =HYPERLINK() formulas, so quotes in a title
     // cannot break the formula and the argument separator does not depend on the locale.
     const titleColumn = Config.FIRST_DATA_COLUMN + COLUMNS.indexOf('title')
@@ -187,18 +200,28 @@ function writeStats(videos) {
 
 function toRow(video, timeZone) {
   const statistics = video.statistics || {}
+  const views = toNumber(statistics.viewCount)
+  const likes = toNumber(statistics.likeCount)
+  const dislikes = toNumber(statistics.dislikeCount)
+  const comments = toNumber(statistics.commentCount)
   const values = {
     // Filled in below as a rich text link. Writing the raw title here would let a title such as
     // "=1+1" or "-- intro" be parsed as a formula, and "2024" as a number.
     title: '',
     publishedAt: formatDateAndTime(new Date(video.snippet.publishedAt), timeZone),
-    views: toNumber(statistics.viewCount),
-    likes: toNumber(statistics.likeCount),
+    views: views,
+    likes: likes,
     // Since December 2021 the API returns dislikeCount only to the owner of the video,
-    // so for most playlists this cell stays empty.
-    dislikes: toNumber(statistics.dislikeCount),
-    comments: toNumber(statistics.commentCount),
-    duration: formatDuration((video.contentDetails || {}).duration)
+    // so for most playlists this cell, and every ratio based on it, stays empty.
+    dislikes: dislikes,
+    comments: comments,
+    duration: formatDuration((video.contentDetails || {}).duration),
+    likesPerView: ratio(likes, views),
+    dislikesPerView: ratio(dislikes, views),
+    // Without dislikes these would always be 100% and 0%, which says nothing, so they stay empty.
+    likesPercent: ratio(likes, sum(likes, dislikes)),
+    dislikesPercent: ratio(dislikes, sum(likes, dislikes)),
+    commentsPerView: ratio(comments, views)
   }
   return COLUMNS.map(column => values[column])
 }
@@ -292,9 +315,32 @@ function videoUrl(videoId) {
   return 'https://www.youtube.com/watch?v=' + videoId
 }
 
-/** The API returns counters as strings, and leaves them out when they are hidden. */
+/**
+ * The API returns counters as strings, and leaves them out when they are hidden.
+ * Anything that is not a number becomes an empty cell too, so a ratio is never NaN.
+ */
 function toNumber(value) {
-  return value === undefined || value === null ? '' : Number(value)
+  if (value === undefined || value === null || value === '') {
+    return ''
+  }
+  const number = Number(value)
+  return Number.isFinite(number) ? number : ''
+}
+
+/**
+ * numerator / denominator, or an empty cell when either value is hidden by the API ('')
+ * or the denominator is 0, e.g. a premiere with no views yet. Never #DIV/0! like a sheet formula.
+ */
+function ratio(numerator, denominator) {
+  if (numerator === '' || denominator === '' || denominator === 0) {
+    return ''
+  }
+  return numerator / denominator
+}
+
+/** a + b, or '' when either value is hidden by the API. */
+function sum(a, b) {
+  return a === '' || b === '' ? '' : a + b
 }
 
 function chunk(items, size) {
