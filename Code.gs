@@ -16,7 +16,9 @@ const Config = Object.freeze({
   FIRST_DATA_COLUMN: 1, // A
   DATE_FORMAT: 'dd-MMM-yyyy | HH:mm:ss',
   // Both playlistItems.list and videos.list accept at most 50 items per request.
-  API_PAGE_SIZE: 50
+  API_PAGE_SIZE: 50,
+  // How long a write waits for another one (menu action or trigger) to finish.
+  LOCK_TIMEOUT_MS: 30 * 1000
 })
 
 // Order of the columns written by the script, starting at column A.
@@ -59,8 +61,10 @@ function updateStats() {
 
   // Download first: if the playlist does not exist or the API fails, the old data stays in the sheet.
   const videos = fetchPlaylistVideos(playlistId)
-  writePlaylistLink(playlistId)
-  writeStats(videos)
+  withSheetLock(() => {
+    writePlaylistLink(playlistId)
+    writeStats(videos)
+  })
 }
 
 /**
@@ -75,15 +79,38 @@ function refreshData() {
       '. Use "YouTube stats > Add URL of playlist" first.')
   }
 
-  writeStats(fetchPlaylistVideos(playlistId))
+  const videos = fetchPlaylistVideos(playlistId)
+  withSheetLock(() => writeStats(videos))
 }
 
 /** Menu action: removes the data written by the script. Formulas in other columns are kept. */
 function clearData() {
-  const sheet = getStatsSheet()
-  clearVideoRows(sheet)
-  sheet.getRange(Config.LAST_UPDATE_CELL).clearContent()
-  sheet.getRange(Config.PLAYLIST_CELL).clearContent()
+  withSheetLock(() => {
+    const sheet = getStatsSheet()
+    clearVideoRows(sheet)
+    sheet.getRange(Config.LAST_UPDATE_CELL).clearContent()
+    sheet.getRange(Config.PLAYLIST_CELL).clearContent()
+  })
+}
+
+/**
+ * Runs the given sheet writes while holding the document lock, so a time-driven trigger and a
+ * menu action that run at the same time cannot interleave their clear and write steps.
+ * Only writes are locked: downloading from the API can take long and needs no lock, and
+ * whichever run writes last leaves a complete, consistent table.
+ */
+function withSheetLock(writeToSheet) {
+  const lock = LockService.getDocumentLock()
+  if (!lock.tryLock(Config.LOCK_TIMEOUT_MS)) {
+    throw new Error('Another update of ' + Config.SHEET_NAME + ' is still running. Try again in a moment.')
+  }
+  try {
+    writeToSheet()
+    // Sheet writes are buffered: apply them before another run can take the lock.
+    SpreadsheetApp.flush()
+  } finally {
+    lock.releaseLock()
+  }
 }
 
 function fetchPlaylistVideos(playlistId) {
