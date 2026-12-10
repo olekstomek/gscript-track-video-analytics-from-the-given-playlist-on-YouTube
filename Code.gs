@@ -1,162 +1,279 @@
 // https://docs.google.com/spreadsheets/d/1HS97RilldRiW7dInC4NbJvbpgi-x4YXzQGF6nTBok7A/edit?usp=sharing
-// This is "Sheet1" by default. Keep it in sync after any renames.
-var SHEET_NAME = 'Video Stats'
 
-// This is the named range containing all video IDs.
-var VIDEO_ID_RANGE_NAME = 'IDs'
+/**
+ * Sheet layout. Keep it in sync with the spreadsheet after renaming the tab or moving cells.
+ *
+ *   B1        date and time of the last update
+ *   D1        link to the playlist (read back by "Refresh data" and by the time-driven trigger)
+ *   A3:G      one row per video, filled in by this script
+ *   H:L       formulas in the spreadsheet itself (ratios per view, percent of likes, ...)
+ */
+const Config = Object.freeze({
+  SHEET_NAME: 'Video Stats',
+  LAST_UPDATE_CELL: 'B1',
+  PLAYLIST_CELL: 'D1',
+  FIRST_DATA_ROW: 3,
+  FIRST_DATA_COLUMN: 1, // A
+  DATE_FORMAT: 'dd-MMM-yyyy | HH:mm:ss',
+  // Both playlistItems.list and videos.list accept at most 50 items per request.
+  API_PAGE_SIZE: 50
+})
 
-// Update these values after adding/removing columns.
-var Column = {
-  TITLE: 'A',
-  PUBLISHEDAT: 'B',
-  VIEWS: 'C',
-  LIKES: 'D',
-  DISLIKES: 'E',
-  COMMENTS: 'F',
-  DURATION: 'G'
-}
+// Order of the columns written by the script, starting at column A.
+const COLUMNS = Object.freeze(['title', 'publishedAt', 'views', 'likes', 'dislikes', 'comments', 'duration'])
 
-// Regex for standrat time iso8601 in YouTube API, eg: PT1H36M26S.
-var iso8601DurationRegex = /(-)?PT(?:([.,\d]+)H)?(?:([.,\d]+)M)?(?:([.,\d]+)S)?/
+// ISO 8601 duration as returned by the YouTube API, e.g. PT1H36M26S, P1DT2H3M4S or P0D.
+const ISO_8601_DURATION_REGEX = /^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/
 
-// Adds a "YouTube" context menu to manually update stats.
+// A playlist ID is taken from the "list" query parameter of a URL, or accepted as is.
+const PLAYLIST_ID_IN_URL_REGEX = /[?&]list=([\w-]+)/
+const PLAYLIST_ID_REGEX = /^[\w-]{10,}$/
+
+// =HYPERLINK("url";"label") or =HYPERLINK("url","label"): written by older versions of this script.
+const HYPERLINK_FORMULA_URL_REGEX = /HYPERLINK\(\s*"([^"]+)"/i
+
+/** Adds the "YouTube stats" menu to the spreadsheet. */
 function onOpen() {
-  var entries = [{name: "Add URL of playlist", functionName: "updateStats"}, 
-                 {name: "Refresh data", functionName: "refreshData"},
-                 {name: "Clear data", functionName: "clearData"}]
-  
-  SpreadsheetApp.getActive().addMenu("YouTube stats", entries)
+  SpreadsheetApp.getUi()
+    .createMenu('YouTube stats')
+    .addItem('Add URL of playlist', 'updateStats')
+    .addItem('Refresh data', 'refreshData')
+    .addItem('Clear data', 'clearData')
+    .addToUi()
 }
 
-// Runs all the necessary methods to collect the results.
+/** Menu action: asks for a playlist URL, then loads the statistics of its videos. */
 function updateStats() {
-  var videosFromPlaylist = retrieveVideosFromPlaylist(null)
-  var videoIds = getVideoIds(videosFromPlaylist)
-  var stats = getStats(videoIds.join(','))
-
-  writeStats(stats)
-}
-
-// Updates the last checked playlist. It is also used by the trigger that updates the data of the playlist videos automatically every specified period of time.
-function refreshData() {
-  var videosFromPlaylist = retrieveVideosFromPlaylist(SpreadsheetApp.getActive().getActiveSheet().getRange("D1").getRichTextValue().getLinkUrl())
-  var videoIds = getVideoIds(videosFromPlaylist)
-  var stats = getStats(videoIds.join(','))
-  
-  writeStats(stats)
-}
-
-// Gets all video IDs from the range.
-function getVideoIds(videosFromPlaylist) {
-  var videoIds = []
-  
-  for (var j = 0; j < videosFromPlaylist.length; j++) {
-    var playlistItem = videosFromPlaylist[j]
-    videoIds.push(playlistItem.snippet.resourceId.videoId)
+  const ui = SpreadsheetApp.getUi()
+  const answer = ui.prompt('YouTube stats', 'Enter the URL of a playlist on YouTube', ui.ButtonSet.OK_CANCEL)
+  if (answer.getSelectedButton() !== ui.Button.OK) {
+    return
   }
-  
+
+  const input = answer.getResponseText().trim()
+  const playlistId = extractPlaylistId(input)
+  if (!playlistId) {
+    ui.alert('This is not a link to a YouTube playlist: ' + input)
+    return
+  }
+
+  // Download first: if the playlist does not exist or the API fails, the old data stays in the sheet.
+  const videos = fetchPlaylistVideos(playlistId)
+  writePlaylistLink(playlistId)
+  writeStats(videos)
+}
+
+/**
+ * Menu action and time-driven trigger: reloads the statistics of the playlist saved in the sheet.
+ * Works without a UI, so it is safe to call from a trigger.
+ */
+function refreshData() {
+  const playlistUrl = readPlaylistLink()
+  const playlistId = playlistUrl && extractPlaylistId(playlistUrl)
+  if (!playlistId) {
+    throw new Error('No playlist link in ' + Config.SHEET_NAME + '!' + Config.PLAYLIST_CELL +
+      '. Use "YouTube stats > Add URL of playlist" first.')
+  }
+
+  writeStats(fetchPlaylistVideos(playlistId))
+}
+
+/** Menu action: removes the data written by the script. Formulas in other columns are kept. */
+function clearData() {
+  const sheet = getStatsSheet()
+  clearVideoRows(sheet)
+  sheet.getRange(Config.LAST_UPDATE_CELL).clearContent()
+  sheet.getRange(Config.PLAYLIST_CELL).clearContent()
+}
+
+function fetchPlaylistVideos(playlistId) {
+  return fetchVideos(fetchPlaylistVideoIds(playlistId))
+}
+
+/** Returns the IDs of all videos in the playlist, in playlist order. */
+function fetchPlaylistVideoIds(playlistId) {
+  const videoIds = []
+  let pageToken
+
+  do {
+    const response = YouTube.PlaylistItems.list('contentDetails', {
+      playlistId: playlistId,
+      maxResults: Config.API_PAGE_SIZE,
+      pageToken: pageToken,
+      fields: 'nextPageToken,items/contentDetails/videoId'
+    })
+    for (const item of response.items || []) {
+      const videoId = item.contentDetails && item.contentDetails.videoId
+      if (videoId) {
+        videoIds.push(videoId)
+      }
+    }
+    pageToken = response.nextPageToken
+  } while (pageToken)
+
   return videoIds
 }
 
-// Shows a window with an input to the url for a playlist on YouTube. Extracts the playlist id from the given url. 
-// Returns the list of movies in the specified playlist.
-function retrieveVideosFromPlaylist(playlistToRefresh) {
-  var response
-  if (playlistToRefresh !== null) {
-    response = playlistToRefresh
-  } else {
-    response = SpreadsheetApp.getUi().prompt('Enter url to playlist with videos on YouTube').getResponseText()
-    clearData()
-    showGivenPlaylist(response)
-  }
-  
-  var splitResponse = response.split("list=")
-  var playlistId = splitResponse[1]
-  var nextPageToken = ''
-  var listOfVideosOnPlaylist = []
-  
-  // This loop retrieves a set of playlist items and checks the nextPageToken in the
-  // response to determine whether the list contains additional items. It repeats that process
-  // until it has retrieved all of the items in the list.
-  while (nextPageToken != null) {
-    var playlistResponse = YouTube.PlaylistItems.list('snippet', {
-      playlistId: playlistId,
-      maxResults: 50,
-      pageToken: nextPageToken
+/**
+ * Returns the details of the given videos, in the order of videoIds.
+ * Videos that are private or deleted are not returned by the API and are skipped.
+ */
+function fetchVideos(videoIds) {
+  const videosById = new Map()
+
+  for (const batch of chunk(videoIds, Config.API_PAGE_SIZE)) {
+    const response = YouTube.Videos.list('snippet,statistics,contentDetails', {
+      // No maxResults here: the API does not support it together with id (max 50 IDs instead).
+      id: batch.join(','),
+      fields: 'items(id,snippet/title,snippet/publishedAt,statistics,contentDetails/duration)'
     })
-    
-    for (var j = 0; j < playlistResponse.items.length; j++) {
-      var playlistItem = playlistResponse.items[j]
-      listOfVideosOnPlaylist.push(playlistItem)
+    for (const video of response.items || []) {
+      videosById.set(video.id, video)
     }
-    nextPageToken = playlistResponse.nextPageToken
   }
-  
-  return listOfVideosOnPlaylist
+
+  return videoIds.filter(id => videosById.has(id)).map(id => videosById.get(id))
 }
 
-// Queries the YouTube API to get stats for all videos.
-function getStats(videoIds) {
-  return YouTube.Videos.list('contentDetails,statistics,snippet', {'id': videoIds}).items
-}
+/** Writes one row per video in a single batch and saves the time of the update. */
+function writeStats(videos) {
+  const sheet = getStatsSheet()
+  const timeZone = sheet.getParent().getSpreadsheetTimeZone()
 
-// Converts the API results to cells in the sheet. Updates the time of the last update of data in the file.
-function writeStats(stats) {
-  var sheet = SpreadsheetApp.getActive().getSheetByName(SHEET_NAME)
-  var row = 3
-  for (var i = 0; i < stats.length; i++) {
-    var cell = sheet.setActiveCell(Column.TITLE + (row + i))
-    cell.setValue('=HYPERLINK("https://www.youtube.com/watch?v=' + stats[i].id + '";"' + stats[i].snippet.title + '")')
-    cell = sheet.setActiveCell(Column.PUBLISHEDAT + (row + i))
-    cell.setValue(setFormatDateAndTime(new Date(stats[i].snippet.publishedAt)))
-    cell = sheet.setActiveCell(Column.VIEWS + (row + i))
-    cell.setValue(stats[i].statistics.viewCount)
-    cell = sheet.setActiveCell(Column.LIKES + (row + i))
-    cell.setValue(stats[i].statistics.likeCount)
-    cell = sheet.setActiveCell(Column.DISLIKES + (row + i))
-    cell.setValue(stats[i].statistics.dislikeCount)
-    cell = sheet.setActiveCell(Column.COMMENTS + (row + i))
-    cell.setValue(stats[i].statistics.commentCount)
-    cell = sheet.setActiveCell(Column.DURATION + (row + i))
-    cell.setValue(parseISO8601Duration(stats[i].contentDetails.duration))
+  // Rows left over from a longer playlist would otherwise stay in the sheet after a refresh.
+  clearVideoRows(sheet)
+
+  if (videos.length > 0) {
+    const rows = videos.map(video => toRow(video, timeZone))
+    const range = sheet.getRange(Config.FIRST_DATA_ROW, Config.FIRST_DATA_COLUMN, rows.length, COLUMNS.length)
+    range.setValues(rows)
+
+    // Titles are rich text links rather than =HYPERLINK() formulas, so quotes in a title
+    // cannot break the formula and the argument separator does not depend on the locale.
+    const titleColumn = Config.FIRST_DATA_COLUMN + COLUMNS.indexOf('title')
+    sheet.getRange(Config.FIRST_DATA_ROW, titleColumn, videos.length, 1)
+      .setRichTextValues(videos.map(video => [link(video.snippet.title, videoUrl(video.id))]))
   }
-  
-  lastUpdateInformation()
+
+  sheet.getRange(Config.LAST_UPDATE_CELL).setValue(formatDateAndTime(new Date(), timeZone))
 }
 
-// Parse time from ISO 8601 to HH:mm:ss.
-function parseISO8601Duration(iso8601Duration) {
-    var matches = iso8601Duration.match(iso8601DurationRegex)
-
-    var value = {
-        hours: matches[2] === undefined ? 0 : matches[2],
-        minutes: matches[3] === undefined ? 0 : matches[3],
-        seconds: matches[4] === undefined ? 0 : matches[4]
-    }
-
-    return value.hours + ":" + value.minutes + ":" + value.seconds
+function toRow(video, timeZone) {
+  const statistics = video.statistics || {}
+  const values = {
+    // Filled in below as a rich text link. Writing the raw title here would let a title such as
+    // "=1+1" or "-- intro" be parsed as a formula, and "2024" as a number.
+    title: '',
+    publishedAt: formatDateAndTime(new Date(video.snippet.publishedAt), timeZone),
+    views: toNumber(statistics.viewCount),
+    likes: toNumber(statistics.likeCount),
+    // Since December 2021 the API returns dislikeCount only to the owner of the video,
+    // so for most playlists this cell stays empty.
+    dislikes: toNumber(statistics.dislikeCount),
+    comments: toNumber(statistics.commentCount),
+    duration: formatDuration((video.contentDetails || {}).duration)
+  }
+  return COLUMNS.map(column => values[column])
 }
 
-// Sets the last date when data was updated.
-function lastUpdateInformation() {
-  SpreadsheetApp.getActive().getSheetByName(SHEET_NAME).getRange("B1").setValue(setFormatDateAndTime(new Date()))
+/** Converts an ISO 8601 duration (PT1H6M2S) to HH:mm:ss (01:06:02). Days are added to hours. */
+function formatDuration(iso8601Duration) {
+  const matches = ISO_8601_DURATION_REGEX.exec(iso8601Duration || '')
+  if (!matches) {
+    return ''
+  }
+
+  const [days, hours, minutes, seconds] = matches.slice(1).map(part => Number(part || 0))
+  return [days * 24 + hours, minutes, seconds].map(part => String(part).padStart(2, '0')).join(':')
 }
 
-// Sets format for date and time
-function setFormatDateAndTime(dateAndTime) {
-  return Utilities.formatDate(dateAndTime, SpreadsheetApp.getActive().getSpreadsheetTimeZone(), "dd-MMM-yyyy | HH:mm:ss")
+/** Returns the playlist ID from a playlist URL, or the input itself if it already is an ID. */
+function extractPlaylistId(urlOrId) {
+  const fromUrl = PLAYLIST_ID_IN_URL_REGEX.exec(urlOrId)
+  if (fromUrl) {
+    return fromUrl[1]
+  }
+  return PLAYLIST_ID_REGEX.test(urlOrId) ? urlOrId : null
 }
 
-// Enters the given link to the playlist into the cell.
-function showGivenPlaylist(response) {
-  SpreadsheetApp.getActive().getSheetByName(SHEET_NAME).getRange("D1").setValue('=HYPERLINK("' + response + '";"playlist")')
+/** Saves a canonical playlist URL, so the link works even if the user typed only the ID or a watch?v=...&list= URL. */
+function writePlaylistLink(playlistId) {
+  getStatsSheet().getRange(Config.PLAYLIST_CELL).setRichTextValue(link('playlist', playlistUrl(playlistId)))
 }
 
-// Clears downloaded data when requested by the user.
-function clearData() {
-  var activeSheet = SpreadsheetApp.getActive().getActiveSheet()
-  
-  activeSheet.getRange("A3:G").clearContent()
-  activeSheet.getRange("B1").clearContent()
-  activeSheet.getRange("D1").clearContent()
+/**
+ * Reads the playlist URL from the sheet: a rich text link, a =HYPERLINK() formula from older versions,
+ * or a URL / ID typed into the cell by hand.
+ */
+function readPlaylistLink() {
+  const cell = getStatsSheet().getRange(Config.PLAYLIST_CELL)
+
+  const formula = HYPERLINK_FORMULA_URL_REGEX.exec(cell.getFormula())
+  if (formula) {
+    return formula[1]
+  }
+
+  const richText = cell.getRichTextValue()
+  const linkUrl = richText && (richText.getLinkUrl() || firstRunLinkUrl(richText))
+  if (linkUrl) {
+    return linkUrl
+  }
+
+  const text = String(cell.getDisplayValue()).trim()
+  return text || null
+}
+
+/** getLinkUrl() is null when only part of the text is a link, so look at the runs too. */
+function firstRunLinkUrl(richText) {
+  const run = richText.getRuns().find(run => run.getLinkUrl())
+  return run ? run.getLinkUrl() : null
+}
+
+function clearVideoRows(sheet) {
+  const lastRow = sheet.getLastRow()
+  if (lastRow >= Config.FIRST_DATA_ROW) {
+    sheet.getRange(Config.FIRST_DATA_ROW, Config.FIRST_DATA_COLUMN,
+      lastRow - Config.FIRST_DATA_ROW + 1, COLUMNS.length).clearContent()
+  }
+}
+
+/**
+ * Always the stats tab by name, never the active sheet: a time-driven trigger has no active
+ * sheet, and the user may run a menu action while looking at a chart tab.
+ */
+function getStatsSheet() {
+  const sheet = SpreadsheetApp.getActive().getSheetByName(Config.SHEET_NAME)
+  if (!sheet) {
+    throw new Error('Sheet "' + Config.SHEET_NAME + '" not found. Update Config.SHEET_NAME after renaming the tab.')
+  }
+  return sheet
+}
+
+function formatDateAndTime(date, timeZone) {
+  return Utilities.formatDate(date, timeZone, Config.DATE_FORMAT)
+}
+
+function link(text, url) {
+  return SpreadsheetApp.newRichTextValue().setText(text).setLinkUrl(url).build()
+}
+
+function playlistUrl(playlistId) {
+  return 'https://www.youtube.com/playlist?list=' + playlistId
+}
+
+function videoUrl(videoId) {
+  return 'https://www.youtube.com/watch?v=' + videoId
+}
+
+/** The API returns counters as strings, and leaves them out when they are hidden. */
+function toNumber(value) {
+  return value === undefined || value === null ? '' : Number(value)
+}
+
+function chunk(items, size) {
+  const chunks = []
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size))
+  }
+  return chunks
 }

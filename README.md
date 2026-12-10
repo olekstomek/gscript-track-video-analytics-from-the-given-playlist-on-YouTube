@@ -34,12 +34,9 @@ To use this solution, [copy my Google Sheet file](https://docs.google.com/spread
 ![alt text](images/YouTubeStats_4.png)
 ![alt text](images/YouTubeStats_5.png)
 
-Known bug:
-```
-GoogleJsonResponseException: API call to youtube.videos.list failed with error: The request specifies an invalid filter parameter.
-
-```
-
-over 50 videos in the playlist (max request in YouTube API is 50).
+Notes:
+- Playlists of any length are supported: the script asks the YouTube API for videos in batches of 50 (the API limit per request). Older versions failed with `The request specifies an invalid filter parameter` for playlists with more than 50 videos.
+- Since December 2021 the YouTube API returns the number of dislikes only to the owner of the video, so column `E` (and the dislike ratios based on it) stays empty for most playlists.
+- Private and deleted videos in the playlist are skipped.
 
 In columns `H`, `I`, `J`, `K`, `L` the results are calculated with Excel functions. If you want to practice, you can replace these functions with Google Apps Script functions. :)
