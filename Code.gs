@@ -315,9 +315,16 @@ function videoUrl(videoId) {
   return 'https://www.youtube.com/watch?v=' + videoId
 }
 
-/** The API returns counters as strings, and leaves them out when they are hidden. */
+/**
+ * The API returns counters as strings, and leaves them out when they are hidden.
+ * Anything that is not a number becomes an empty cell too, so a ratio is never NaN.
+ */
 function toNumber(value) {
-  return value === undefined || value === null ? '' : Number(value)
+  if (value === undefined || value === null || value === '') {
+    return ''
+  }
+  const number = Number(value)
+  return Number.isFinite(number) ? number : ''
 }
 
 /**
