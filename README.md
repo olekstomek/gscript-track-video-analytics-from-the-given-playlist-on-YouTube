@@ -36,7 +36,18 @@ To use this solution, [copy my Google Sheet file](https://docs.google.com/spread
 
 Notes:
 - Playlists of any length are supported: the script asks the YouTube API for videos in batches of 50 (the API limit per request). Older versions failed with `The request specifies an invalid filter parameter` for playlists with more than 50 videos.
-- Since December 2021 the YouTube API returns the number of dislikes only to the owner of the video, so column `E` (and the dislike ratios based on it) stays empty for most playlists.
+- Since December 2021 the YouTube API returns the number of dislikes only to the owner of the video, so column `E` (and the ratios `I`, `J`, `K` based on it) stays empty for most playlists.
 - Private and deleted videos in the playlist are skipped.
 
-In columns `H`, `I`, `J`, `K`, `L` the results are calculated with Excel functions. If you want to practice, you can replace these functions with Google Apps Script functions. :)
+Columns `H` to `L` are calculated by the script and written as values (shown as percents), not as sheet formulas:
+
+| Column | Header | Value |
+|---|---|---|
+| `H` | L / V | likes / views |
+| `I` | D / V | dislikes / views |
+| `J` | % L | likes / (likes + dislikes) |
+| `K` | % D | dislikes / (likes + dislikes) |
+| `L` | C / V | comments / views |
+
+A ratio cell stays empty when a value it needs is hidden by the API (for example dislikes, so `I`, `J` and `K` are empty for most playlists) or when a video has no views yet, instead of showing `#DIV/0!`.
+The first refresh after updating the script replaces the old formulas in `H:L` with values; conditional formatting and the charts in the other tabs keep working.
